@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import datetime
+import fnmatch
 import glob
 import mimetypes
 import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Generator
+from typing import Generator, Iterable
 
 import webvtt
 
@@ -40,15 +41,23 @@ class Media:
     subtitles: list[Path]
 
     def __init__(
-        self, path: Path, web_base: str = "", start: float = 0, end: float = 0
+        self,
+        path: Path,
+        web_base: str = "",
+        start: float = 0,
+        end: float = 0,
+        subtitles: list[Path] | None = None,
     ) -> None:
         self.path = path
         self.web_base = web_base
         self.start = start
         self.end = end
-        self.subtitles = []
-        for sub_path in consts.MEDIA_PATH.rglob(f"*{glob.escape(path.stem)}*.vtt"):
-            self.subtitles.append(sub_path)
+        if subtitles is None:
+            # Fall back to scanning the whole tree for this single video. Callers
+            # that build many Media at once should pass a pre-scanned list instead
+            # (see get_all_media / get_matching_media) to avoid re-walking the tree.
+            subtitles = match_subtitles(consts.MEDIA_PATH.rglob("*.vtt"), path.stem)
+        self.subtitles = subtitles
 
     def to_playlist_entry(self) -> dict:
         """Convert to the JSON structure expected by videojs-playlist"""
@@ -84,19 +93,37 @@ class Subtitle:
     video: str
 
 
+def match_subtitles(vtt_paths: Iterable[Path], stem: str) -> list[Path]:
+    """Return the subtitle files belonging to a video with the given stem.
+
+    This mirrors the previous per-video ``rglob(f"*{stem}*.vtt")`` match, but runs
+    against an already-collected list of ``.vtt`` paths so the media tree only has
+    to be walked once per operation instead of once per video.
+    """
+    pattern = f"*{glob.escape(stem)}*.vtt"
+    return [p for p in vtt_paths if fnmatch.fnmatch(p.name, pattern)]
+
+
 def get_all_media() -> list[Media]:
     media_list = []
+    # Walk the tree once and reuse the subtitle listing for every video, instead of
+    # re-scanning the whole media folder inside each Media (which was O(videos * tree)).
+    vtt_paths = list(consts.MEDIA_PATH.rglob("*.vtt"))
     # TODO: support more formats
     for path in consts.MEDIA_PATH.rglob("*.webm"):
-        media_list.append(Media(path))
+        media_list.append(Media(path, subtitles=match_subtitles(vtt_paths, path.stem)))
     return media_list
 
 
 def get_matching_media(mw: AnkiQt, db: DB, text: str) -> list[Media]:
     media_list = []
     web_base = f"/_addons/{mw.addonManager.addonFromModule(__name__)}/user_files/{consts.MEDIA_PATH.name}/"
+    vtt_paths = list(consts.MEDIA_PATH.rglob("*.vtt"))
     for video, start, end in db.search(text):
-        media_list.append(Media(consts.MEDIA_PATH / video, web_base, start, end))
+        path = consts.MEDIA_PATH / video
+        media_list.append(
+            Media(path, web_base, start, end, match_subtitles(vtt_paths, path.stem))
+        )
     return media_list
 
 
